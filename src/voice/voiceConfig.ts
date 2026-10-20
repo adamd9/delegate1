@@ -8,6 +8,19 @@ export type ChatVoiceConfig = {
   ttsFormat: "mp3";
 };
 
+export function getRealtimeVoiceModel(): string {
+  const base = getAgent("base");
+  return configService.get("REALTIME_MODEL") || base.voiceModel || base.model || "gpt-realtime-2";
+}
+
+export function isBrowserLiveEnabled(): boolean {
+  return configService.get("BROWSER_LIVE_ENABLED") === "true";
+}
+
+export function isPhoneLiveEnabled(): boolean {
+  return configService.get("PHONE_LIVE_ENABLED") === "true";
+}
+
 export function getChatVoiceConfig(): ChatVoiceConfig {
   const base = getAgent("base");
   const voice = configService.get("REALTIME_VOICE") || base.voice || "ballad";

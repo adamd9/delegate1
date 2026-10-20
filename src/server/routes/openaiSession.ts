@@ -1,5 +1,6 @@
 import type { Application, Request, Response } from 'express';
 import { configService } from '../../config';
+import { getRealtimeVoiceModel } from '../../voice/voiceConfig';
 
 // Proxy route for OpenAI Realtime session token generation.
 // Keeps the API key server-side; browser never sees it.
@@ -19,7 +20,7 @@ export function registerOpenAiSessionRoute(app: Application) {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'gpt-4o-realtime-preview-2025-06-03',
+          model: getRealtimeVoiceModel(),
         }),
       });
       const data = await response.json();

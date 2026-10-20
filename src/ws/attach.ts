@@ -7,7 +7,7 @@ import { establishCallSocket } from '../session/call';
 import { establishBrowserCallSocket } from '../session/browserCall';
 import { establishChatSocket } from '../session/chat';
 import { establishDeepgramProxy } from './deepgramProxy';
-import { session, isOpen, jsonSend } from '../session/state';
+import { session, isOpen, jsonSend, closeModel } from '../session/state';
 import { setCopilotBroadcast, getActiveSession } from '../tools/handlers/copilotCli';
 import { handleVncWebSocket, validateVncToken } from '../browser/vncProxy';
 
@@ -103,6 +103,7 @@ export function attachWebSockets(
     const type = parts[0];
 
     if (type === 'call') {
+      closeModel();
       // Restore old logic: only one active Twilio connection (session.twilioConn)
       if (session && session.twilioConn) {
         try {
@@ -134,6 +135,7 @@ export function attachWebSockets(
         }
       });
     } else if (type === 'browser-call') {
+      closeModel();
       if (session && session.twilioConn) {
         try {
           console.warn('[ws][attach] Closing existing twilioConn due to new /browser-call connection');

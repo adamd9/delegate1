@@ -153,6 +153,7 @@
   let holdSources = new Set();
   let isConnected = false;
   let isConnecting = false;
+  let modelReady = false;
 
   // ── Logging ───────────────────────────────────────────────────────────────────
   function addLog(msg, type = 'info') {
@@ -272,24 +273,32 @@
     document.getElementById('ws-label').textContent = `WS: ${wsUrl}`;
 
     try {
-      ws = new WebSocket(wsUrl);
+      const connection = new WebSocket(wsUrl);
+      ws = connection;
 
-      ws.onopen = async () => {
+      connection.onopen = async () => {
+        if (ws !== connection) return;
         try {
           addLog('WebSocket connected', 'success');
           isConnected = true;
           isConnecting = false;
-          setStatus('Connected', 'connected');
+          setStatus('Connecting voice model...', 'connecting');
           updateBtn();
 
           const ctx = await ensureAudioContext();
+          if (ws !== connection) return;
           playbackTime = ctx.currentTime + 0.05;
+          playbackMutedUntil = 0;
 
-          ws.send(JSON.stringify({ event: 'start' }));
+          connection.send(JSON.stringify({ event: 'start' }));
 
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
           });
+          if (ws !== connection) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
           micStream = stream;
 
           const source = ctx.createMediaStreamSource(stream);
@@ -304,7 +313,7 @@
 
           proc.onaudioprocess = (evt) => {
             try {
-              if (!ws || ws.readyState !== WebSocket.OPEN) return;
+              if (ws !== connection || connection.readyState !== WebSocket.OPEN || !modelReady) return;
               const input = evt.inputBuffer.getChannelData(0);
               const merged = new Float32Array(floatCarry.length + input.length);
               merged.set(floatCarry, 0);
@@ -319,7 +328,7 @@
                 const slice = resampled.subarray(start, start + frameSamples);
                 const pcm16 = new Int16Array(slice.length);
                 for (let i = 0; i < slice.length; i++) pcm16[i] = clampToInt16(slice[i]);
-                ws.send(JSON.stringify({ event: 'media', media: { timestamp: Date.now(), payload: int16ToBase64(pcm16) } }));
+                connection.send(JSON.stringify({ event: 'media', media: { timestamp: Date.now(), payload: int16ToBase64(pcm16) } }));
               }
               const consumedAtIn = Math.floor(usableSamples * (inRate / outRate));
               floatCarry = merged.subarray(consumedAtIn);
@@ -330,15 +339,31 @@
           proc.connect(ctx.destination);
           addLog('Microphone streaming started (PCM16 @ 24kHz)', 'success');
         } catch (err) {
+          if (ws !== connection) return;
           addLog(`Failed to start mic: ${err?.message || err}`, 'error');
           await disconnect();
         }
       };
 
-      ws.onmessage = async (evt) => {
+      connection.onmessage = async (evt) => {
+        if (ws !== connection) return;
         try {
           const msg = JSON.parse(evt.data);
-          if (msg?.event === 'voice_settings_ack') return;
+          if (msg?.event === 'voice.ready') {
+            modelReady = true;
+            setStatus(`Connected - ${msg.provider}: ${msg.model}`, 'connected');
+            addLog(`Voice ready: ${msg.provider} / ${msg.model}`, 'success');
+            return;
+          }
+          if (msg?.event === 'voice.error') {
+            setStatus('Voice error - see logs', 'disconnected');
+            addLog(msg.message || 'Voice session failed', 'error');
+            return;
+          }
+          if (msg?.event === 'voice_settings_ack') {
+            if (msg.error) addLog(msg.error, 'error');
+            return;
+          }
           if (msg?.event === 'clear') { await clearPlayback(); return; }
           if (msg?.event === 'hold.clear') { clearHoldPlayback(); return; }
           if (msg?.event === 'hold.media' && msg?.media?.payload) { await playHoldPcm16(msg.media.payload, 24000); return; }
@@ -346,9 +371,12 @@
         } catch {}
       };
 
-      ws.onerror = () => addLog('WebSocket error', 'error');
+      connection.onerror = () => {
+        if (ws === connection) addLog('WebSocket error', 'error');
+      };
 
-      ws.onclose = () => {
+      connection.onclose = () => {
+        if (ws !== connection) return;
         addLog('WebSocket closed', 'info');
         void disconnect();
       };
@@ -362,6 +390,7 @@
   }
 
   async function disconnect() {
+    modelReady = false;
     isConnecting = false;
     isConnected = false;
     setStatus('Disconnected', 'disconnected');
@@ -377,6 +406,8 @@
     micSource = null;
     try { micStream?.getTracks().forEach(t => t.stop()); } catch {}
     micStream = null;
+    await clearPlayback();
+    clearHoldPlayback();
 
     addLog('Disconnected', 'success');
   }

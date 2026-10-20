@@ -12,11 +12,12 @@ import {
   closeModel,
 } from "./state";
 import { processRealtimeModelEvent, buildRealtimeGreetingInstruction, buildRealtimeSessionConfig, sendVoiceSessionRecycleCue } from "./call";
-import { getChatVoiceConfig } from "../voice/voiceConfig";
+import { getRealtimeVoiceModel, isBrowserLiveEnabled } from "../voice/voiceConfig";
 import { classifyOpenAIError } from "../services/openaiErrors";
 import { getVoiceModePreset } from "../voice/voiceDefaults";
 import { configService } from "../config";
 import { closeActivitySpan, ensureActivitySpan } from '../timeline/activity';
+import { establishLiveModelConnection } from './liveCall';
 
 let browserSessionRecycleTimer: NodeJS.Timeout | undefined;
 const BROWSER_SESSION_RECYCLE_INTERVAL_MS = 90_000;
@@ -40,6 +41,7 @@ function stopBrowserSessionRecycleLoop() {
 
 function scheduleBrowserSessionRecycleLoop(delayMs = BROWSER_SESSION_RECYCLE_INTERVAL_MS) {
   stopBrowserSessionRecycleLoop();
+  if (session.voiceProtocol === 'live') return;
   if (!isServerVadPeriodicSessionRecycleEnabled()) return;
 
   browserSessionRecycleTimer = setTimeout(() => {
@@ -105,8 +107,11 @@ export function establishBrowserCallSocket(ws: WebSocket, openAIApiKey: string) 
   session.openAIApiKey = openAIApiKey;
   session.browserConn = ws;
 
-  ws.on("message", (data) => processBrowserCallEvent(data));
+  ws.on("message", (data) => {
+    if (session.browserConn === ws) processBrowserCallEvent(data);
+  });
   ws.on("error", (err) => {
+    if (session.browserConn !== ws) return;
     try {
       console.error('[ws][browser-call] websocket error', err);
     } catch {}
@@ -116,6 +121,7 @@ export function establishBrowserCallSocket(ws: WebSocket, openAIApiKey: string) 
     } catch {}
   });
   ws.on("close", (code: number, reason: Buffer) => {
+    if (session.browserConn !== ws) return;
     try {
       const r = reason?.toString?.() || '';
       console.warn('[ws][browser-call] websocket closed', { code, reason: r });
@@ -124,6 +130,9 @@ export function establishBrowserCallSocket(ws: WebSocket, openAIApiKey: string) 
     // Mirror the in-band "close" event cleanup so that abrupt browser
     // disconnects (tab close, network drop) don't leave modelConn open
     // and block the next session from initializing.
+    if (session.currentActivitySpanKind === 'voice' && session.currentConversationId) {
+      closeActivitySpan(session.currentConversationId, 'voice_ended');
+    }
     try {
       closeAllConnections();
     } catch {}
@@ -162,13 +171,21 @@ export function processBrowserCallEvent(data: RawData) {
         ensureActivitySpan((session as any).currentConversationId, 'voice', 'voice');
       } catch {}
 
-      establishBrowserRealtimeModelConnection();
-      scheduleBrowserSessionRecycleLoop();
+      if (isBrowserLiveEnabled()) {
+        establishLiveModelConnection('browser');
+      } else {
+        establishBrowserRealtimeModelConnection();
+        scheduleBrowserSessionRecycleLoop();
+      }
       break;
     }
     case "media": {
       session.latestMediaTimestamp = msg.media?.timestamp;
       (session as any).lastInboundAudioAtMs = Date.now();
+      if (session.voiceProtocol === 'live') {
+        if (typeof msg.media?.payload === 'string') session.liveVoiceSession?.sendAudio(msg.media.payload);
+        break;
+      }
       if (isOpen(session.modelConn)) {
         jsonSend(session.modelConn, {
           type: "input_audio_buffer.append",
@@ -184,6 +201,14 @@ export function processBrowserCallEvent(data: RawData) {
       break;
     }
     case "voice_settings": {
+      if (session.voiceProtocol === 'live') {
+        jsonSend(session.browserConn, {
+          event: 'voice_settings_ack',
+          settings: { applied_to_model: false },
+          error: 'GPT-Live manages turn-taking automatically; Realtime VAD settings do not apply.',
+        });
+        break;
+      }
       // Allow the browser UI to adjust voice tuning at runtime, using the same
       // mechanism as the set_voice_noise_mode agent tool.
       try {
@@ -285,12 +310,9 @@ function establishBrowserRealtimeModelConnection(options?: { skipGreeting?: bool
   if (!hasConnection || !session.openAIApiKey) return;
   if (isOpen(session.modelConn)) return;
 
-  const voiceModel =
-    getAgent("base").voiceModel ||
-    getAgent("base").model ||
-    "gpt-4o-realtime-preview-2024-12-17";
+  const voiceModel = getRealtimeVoiceModel();
 
-  session.modelConn = new WebSocket(
+  const modelConn = new WebSocket(
     `wss://api.openai.com/v1/realtime?model=${voiceModel}`,
     {
       headers: {
@@ -298,8 +320,11 @@ function establishBrowserRealtimeModelConnection(options?: { skipGreeting?: bool
       },
     }
   );
+  session.modelConn = modelConn;
+  session.voiceProtocol = 'realtime';
 
   session.modelConn.on("open", () => {
+    if (session.modelConn !== modelConn) return;
     session.previousResponseId = undefined;
     session.pendingCompactedInput = undefined;
     try {
@@ -323,12 +348,24 @@ function establishBrowserRealtimeModelConnection(options?: { skipGreeting?: bool
     }
   });
 
-  session.modelConn.on("message", (data: RawData) =>
-    processRealtimeModelEvent(data, logsClients, chatClients)
-  );
+  session.modelConn.on("message", (data: RawData) => {
+    if (session.modelConn !== modelConn) return;
+    processRealtimeModelEvent(data, logsClients, chatClients);
+    const event = parseMessage(data);
+    if (event?.type === 'error') {
+      jsonSend(session.browserConn, {
+        event: 'voice.error', message: event.error?.message || 'OpenAI Realtime session error',
+      });
+    }
+    if (event?.type === 'session.updated') {
+      jsonSend(session.browserConn, { event: 'voice.ready', provider: 'realtime', model: voiceModel });
+    }
+  });
   session.modelConn.on("error", (err) => {
+    if (session.modelConn !== modelConn) return;
     try {
       const errInfo = classifyOpenAIError(err);
+      jsonSend(session.browserConn, { event: 'voice.error', message: errInfo.userMessage });
       if (errInfo.isQuotaOrRateLimit) {
         console.error(`🚫 OpenAI quota/rate-limit error on browser-call realtime (code=${errInfo.code}, type=${errInfo.errorType}): ${errInfo.message}`);
         // Notify connected chat clients so the UI shows the issue
@@ -348,11 +385,14 @@ function establishBrowserRealtimeModelConnection(options?: { skipGreeting?: bool
     closeModel();
   });
   session.modelConn.on("close", (code: number, reason: Buffer) => {
+    if (session.modelConn !== modelConn) return;
     try {
       const r = reason?.toString?.() || '';
       (session as any).lastModelClose = { code, reason: r, atMs: Date.now(), source: 'browser-call' };
       console.warn('[ws][openai-realtime] websocket closed (browser-call)', { code, reason: r });
     } catch {}
+    jsonSend(session.browserConn, { event: 'voice.error', message: 'OpenAI Realtime connection closed. Reconnect to try again.' });
     closeModel();
+    session.browserConn?.close();
   });
 }

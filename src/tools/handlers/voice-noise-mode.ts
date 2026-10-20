@@ -114,6 +114,10 @@ export const setVoiceNoiseModeTool: FunctionHandler = {
   },
 
   handler: async (args: any) => {
+    if (session.voiceProtocol === 'live') {
+      console.warn('[voice-noise-mode] Realtime VAD settings are not supported by GPT-Live');
+      return { status: 'unsupported', applied_to_model: false, error: 'GPT-Live manages turn-taking automatically.' };
+    }
     const validModes: NoiseMode[] = ["normal", "noisy", "semantic_high", "semantic_medium"];
     const mode: NoiseMode = validModes.includes(args?.mode) ? args.mode : "normal";
     const base = preset(mode);

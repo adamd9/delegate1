@@ -1,5 +1,6 @@
 import { RawData, WebSocket } from "ws";
 import { Channel } from '../agentConfigs/context';
+import type { LiveSession } from '../voice/liveSession';
 
 // Mirror of the Session shape used by the current sessionManager
 export type ConversationItem =
@@ -35,6 +36,8 @@ export interface Session {
   frontendConn?: WebSocket;
   chatConn?: WebSocket;
   modelConn?: WebSocket; // Raw WebSocket for voice
+  voiceProtocol?: 'realtime' | 'live';
+  liveVoiceSession?: LiveSession;
   textModelConn?: WebSocket; // OpenAI SDK WebSocket for text
   openaiClient?: any; // typed in channel modules
   voiceTuning?: {
@@ -141,8 +144,17 @@ export function cleanupConnection(ws?: WebSocket) {
 }
 
 export function closeModel() {
-  cleanupConnection(session.modelConn);
+  const connection = session.modelConn;
+  const liveVoiceSession = session.liveVoiceSession;
   session.modelConn = undefined;
+  session.voiceProtocol = undefined;
+  session.liveVoiceSession = undefined;
+  session.waitingForTool = false;
+  session.responseStartTimestamp = undefined;
+  if (liveVoiceSession) liveVoiceSession.close();
+  else if (connection && connection.readyState !== WebSocket.CLOSED && connection.readyState !== WebSocket.CLOSING) {
+    connection.close();
+  }
   if (!session.twilioConn && !session.browserConn && !session.frontendConn) {
     // Release channel resources without severing the long-lived relationship timeline.
     const continuity: Partial<Session> = {
@@ -178,10 +190,7 @@ export function closeAllConnections() {
     session.browserConn.close();
     session.browserConn = undefined;
   }
-  if (session.modelConn) {
-    session.modelConn.close();
-    session.modelConn = undefined;
-  }
+  closeModel();
   if (session.frontendConn) {
     session.frontendConn.close();
     session.frontendConn = undefined;

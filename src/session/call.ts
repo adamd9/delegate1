@@ -9,7 +9,8 @@ import { HOLD_MUSIC_ULAW_BASE64, HOLD_MUSIC_DURATION_MS } from "../assets/holdMu
 import { appendEvent, ThoughtFlowStepType, ensureSession } from "../observability/thoughtflow";
 import { addConversationEvent } from "../db/sqlite";
 import { chatClients, logsClients } from "../ws/clients";
-import { getChatVoiceConfig } from "../voice/voiceConfig";
+import { getChatVoiceConfig, getRealtimeVoiceModel, isPhoneLiveEnabled } from "../voice/voiceConfig";
+import { establishLiveModelConnection } from './liveCall';
 import { classifyOpenAIError } from "../services/openaiErrors";
 import { memoryModule } from '../memory';
 import type { ContextTurn } from '../memory';
@@ -360,6 +361,7 @@ function stopTwilioSessionRecycleLoop() {
 
 function scheduleTwilioSessionRecycleLoop(delayMs = TWILIO_SESSION_RECYCLE_INTERVAL_MS) {
   stopTwilioSessionRecycleLoop();
+  if (session.voiceProtocol === 'live') return;
   if (!isServerVadPeriodicSessionRecycleEnabled()) return;
 
   twilioSessionRecycleTimer = setTimeout(() => {
@@ -455,8 +457,11 @@ export function establishCallSocket(ws: WebSocket, openAIApiKey: string) {
   session.openAIApiKey = openAIApiKey;
   session.twilioConn = ws;
   // Twilio realtime media/events from the voice call
-  ws.on("message", (data) => processRealtimeCallEvent(data));
+  ws.on("message", (data) => {
+    if (session.twilioConn === ws) processRealtimeCallEvent(data);
+  });
   ws.on("error", (err) => {
+    if (session.twilioConn !== ws) return;
     try {
       console.error('[ws][twilio-call] websocket error', err);
     } catch {}
@@ -467,12 +472,16 @@ export function establishCallSocket(ws: WebSocket, openAIApiKey: string) {
     } catch {}
   });
   ws.on("close", (code: number, reason: Buffer) => {
+    if (session.twilioConn !== ws) return;
     try {
       const r = reason?.toString?.() || '';
       console.warn('[ws][twilio-call] websocket closed', { code, reason: r, streamSid: session.streamSid });
     } catch {}
     finalizeRun();
     stopTwilioSessionRecycleLoop();
+    if (session.currentActivitySpanKind === 'voice' && session.currentConversationId) {
+      closeActivitySpan(session.currentConversationId, 'voice_ended');
+    }
     // Twilio drops the WS directly on caller hangup without sending a
     // media-stream "close" event, so the cleanup in processRealtimeCallEvent's
     // "close" case never fires. Without this, modelConn survives across calls
@@ -487,7 +496,10 @@ export function establishCallSocket(ws: WebSocket, openAIApiKey: string) {
 
 // Handle realtime events from Twilio's media stream WebSocket
 // (start, media, close, etc.) for active voice calls
-export function processRealtimeCallEvent(data: RawData) {
+export function processRealtimeCallEvent(
+  data: RawData,
+  connectLive: typeof establishLiveModelConnection = establishLiveModelConnection,
+) {
   const msg = parseMessage(data);
   if (!msg) return;
 
@@ -516,12 +528,36 @@ export function processRealtimeCallEvent(data: RawData) {
         }
         ensureActivitySpan((session as any).currentConversationId, 'voice', 'voice');
       } catch {}
-      establishRealtimeModelConnection();
-      scheduleTwilioSessionRecycleLoop();
+      if (isPhoneLiveEnabled()) {
+        stopTwilioSessionRecycleLoop();
+        try {
+          const format = msg.start.mediaFormat;
+          if (format && (format.encoding !== 'audio/x-mulaw' || format.sampleRate !== 8000 || format.channels !== 1)) {
+            throw new Error('Twilio GPT-Live requires mono G.711 mu-law audio at 8000 Hz');
+          }
+          connectLive('phone');
+        } catch (error) {
+          const message = `GPT-Live phone startup failed: ${error instanceof Error ? error.message : String(error)}`;
+          console.error('[voice][live]', message);
+          broadcastVoiceContextActivity({ type: 'chat.error', error: message, channel: 'voice' });
+          if (session.currentActivitySpanKind === 'voice' && session.currentConversationId) {
+            closeActivitySpan(session.currentConversationId, 'voice_ended');
+          }
+          closeAllConnections();
+        }
+      } else {
+        establishRealtimeModelConnection();
+        scheduleTwilioSessionRecycleLoop();
+      }
       break;
     case "media":
+      if (msg.media?.track === 'outbound') break;
       session.latestMediaTimestamp = msg.media.timestamp;
       (session as any).lastInboundAudioAtMs = Date.now();
+      if (session.voiceProtocol === 'live') {
+        if (typeof msg.media?.payload === 'string') session.liveVoiceSession?.sendAudio(msg.media.payload);
+        break;
+      }
       if (isOpen(session.modelConn)) {
         jsonSend(session.modelConn, {
           type: "input_audio_buffer.append",
@@ -535,6 +571,7 @@ export function processRealtimeCallEvent(data: RawData) {
         logDroppingAudioIfNeeded('twilio');
       }
       break;
+    case "stop":
     case "close":
       console.info("📞 Call closed");
       finalizeRun();
@@ -564,8 +601,8 @@ export function establishRealtimeModelConnection(options?: { skipGreeting?: bool
     });
   } catch {}
 
-  const voiceModel = configService.get('REALTIME_MODEL') || getAgent('base').voiceModel || getAgent('base').model || "gpt-4o-realtime-preview-2024-12-17";
-  session.modelConn = new WebSocket(
+  const voiceModel = getRealtimeVoiceModel();
+  const modelConn = new WebSocket(
     `wss://api.openai.com/v1/realtime?model=${voiceModel}`,
     {
       headers: {
@@ -573,8 +610,11 @@ export function establishRealtimeModelConnection(options?: { skipGreeting?: bool
       },
     }
   );
+  session.modelConn = modelConn;
+  session.voiceProtocol = 'realtime';
 
   session.modelConn.on("open", () => {
+    if (session.modelConn !== modelConn) return;
     session.previousResponseId = undefined;
     session.pendingCompactedInput = undefined;
     const sessionConfig = buildRealtimeSessionConfig('voice', 'g711_ulaw');
@@ -609,8 +649,11 @@ export function establishRealtimeModelConnection(options?: { skipGreeting?: bool
     }
   });
 
-  session.modelConn.on("message", (data: RawData) => processRealtimeModelEvent(data, logsClients, chatClients));
+  session.modelConn.on("message", (data: RawData) => {
+    if (session.modelConn === modelConn) processRealtimeModelEvent(data, logsClients, chatClients);
+  });
   session.modelConn.on("error", (err) => {
+    if (session.modelConn !== modelConn) return;
     try {
       const errInfo = classifyOpenAIError(err);
       if (errInfo.isQuotaOrRateLimit) {
@@ -632,6 +675,7 @@ export function establishRealtimeModelConnection(options?: { skipGreeting?: bool
     closeModel();
   });
   session.modelConn.on("close", (code: number, reason: Buffer) => {
+    if (session.modelConn !== modelConn) return;
     try {
       const r = reason?.toString?.() || '';
       (session as any).lastModelClose = { code, reason: r, atMs: Date.now() };
@@ -1220,4 +1264,3 @@ async function handleFunctionCall(item: { name: string; arguments: string; call_
     }
   }
 }
-

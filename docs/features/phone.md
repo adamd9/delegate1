@@ -81,6 +81,25 @@ That's it! Call your Twilio number from your mobile. Your delegate will pick up 
 
 You don't have to wait for your delegate to finish speaking. Just start talking and it will stop and listen to you — exactly like interrupting a person on a real call.
 
+## Experimental GPT-Live phone calls
+
+To trial Live on your usual phone:
+
+1. Open **Settings > Voice Settings**.
+2. Enable **Experimental GPT-Live (phone calls)** and save.
+3. Choose **GPT-Live Voice** and, if needed, **GPT-Live Backend Model**. These settings are shared with browser Live.
+4. Start a new call, either by calling your Twilio number or asking the delegate to call you.
+
+`PHONE_LIVE_ENABLED` defaults to `false`. The browser switch is independent, so enabling browser Live alone never changes phone calls. Provider selection is fixed for each call. To roll back, disable the phone switch, save, and start a new call; Realtime remains the default.
+
+Live uses the documented `gpt-live-1` API identifier, not a separately verified 1.1 API model. It bridges Twilio's raw G.711 mu-law at 8 kHz directly to the Live WebSocket API without PCM transcoding. Up to five seconds of opening audio are buffered while startup completes; overflow fails explicitly rather than silently discarding speech.
+
+Inbound and agent-initiated calls retain the shared conversation timeline, memory, and existing policy-allowed tools. Outbound calls pass their triggering conversation and a follow-up greeting to Live. Realtime VAD settings, periodic reconnects, voice speed, and hold music do not apply: Live owns full-duplex turn-taking.
+
+Live is billed at the currently documented **$0.05/minute**, plus backend model/tool costs and normal Twilio charges. Hangup closes the phone transport immediately while the server briefly retains the Live connection to collect final usage. Errors are logged and sent to connected chat clients; the phone stream is not sent browser-only status messages, and there is no silent fallback to Realtime.
+
+Regression tests: `npm run test:live` covers inbound/outbound routing, unchanged mu-law bytes in both directions, startup buffering, tools, hangup, and Realtime rollback using local mock sockets. Actual PSTN audio quality, interruption latency, and project API access still require a real-call trial before broad enablement.
+
 ---
 
 ## After an ngrok restart
@@ -116,15 +135,16 @@ Your delegate handles one phone (or browser voice) call at a time. A second inco
 ```
 Caller ──▶ Twilio PSTN ──▶ GET/POST /twiml (TwiML response)
                                     │
-                         <Stream> ──▶ wss://<PUBLIC_URL>/call ──▶ OpenAI Realtime API
+                         <Stream> ──▶ wss://<PUBLIC_URL>/call ──▶ OpenAI Realtime or Live API
 ```
 
 | Endpoint | Purpose |
 |---|---|
 | `GET/POST /twiml` | Returns TwiML that opens a media stream back to this server |
-| `WS /call` | Bridges G.711 µ-law audio to OpenAI Realtime |
+| `WS /call` | Bridges G.711 µ-law audio to Realtime (default) or opt-in GPT-Live |
 
 - Handler: `src/session/call.ts`
+- Shared Live adapter: `src/session/liveCall.ts`
 - TwiML template: `src/twiml.xml`
 - Barge-in: Realtime API handles interruption natively (`interrupt_response: true`); server-side logic focuses on playback buffer flush/suppression of stale deltas
 - Auth: `/twiml` is on the public path list (`INSTALL_PUBLIC_PATHS`) — no auth token required for Twilio to reach it
